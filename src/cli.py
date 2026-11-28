@@ -18,15 +18,18 @@ import requests
 from planner import (
     DISTRIBUTION_HIGH_CZK_PER_MWH,
     DISTRIBUTION_LOW_CZK_PER_MWH,
+    LOW_TARIFF_WINDOWS,
     PlanningInputs,
     build_cnb_url,
     build_ote_url,
     daterange_window,
+    format_tariff_windows,
     load_cnb_eur_czk_rate,
     load_ha_entity_state,
     load_inputs_file,
     load_ote_15min_prices_eur_per_mwh,
     parse_hhmm,
+    parse_tariff_windows,
     plan_charging,
     prague_tz,
 )
@@ -169,7 +172,16 @@ def _main() -> int:
         "--distribution-low-czk-per-mwh",
         type=float,
         default=DISTRIBUTION_LOW_CZK_PER_MWH,
-        help="Low-tariff distribution cost added on top of the spot price (00:30-04:30, 11:30-15:30).",
+        help="Low-tariff distribution cost added on top of the spot price.",
+    )
+    ap.add_argument(
+        "--low-tariff-windows",
+        default=format_tariff_windows(LOW_TARIFF_WINDOWS),
+        help=(
+            "Low-tariff periods in local time, comma-separated HH:MM-HH:MM on quarter "
+            "hours (a window may cross midnight, e.g. 22:00-02:00). All other times are "
+            "high tariff. Default: %(default)s"
+        ),
     )
     ap.add_argument("--charge-power-kw", type=float, default=3.0)
     ap.add_argument("--battery-capacity-kwh", type=float, default=14.2)
@@ -318,6 +330,7 @@ def _main() -> int:
         prefer_window=bool(args.prefer_window),
         distribution_high_czk_per_mwh=args.distribution_high_czk_per_mwh,
         distribution_low_czk_per_mwh=args.distribution_low_czk_per_mwh,
+        low_tariff_windows=parse_tariff_windows(args.low_tariff_windows),
     )
 
     result = plan_charging(ote_df=ote_df, inputs=inputs, tz=tz)
@@ -346,6 +359,9 @@ def _main() -> int:
     )
     print(
         f"Distribution high / low:     {inputs.distribution_high_czk_per_mwh:.2f} / {inputs.distribution_low_czk_per_mwh:.2f} CZK/MWh"
+    )
+    print(
+        f"Low-tariff windows:          {format_tariff_windows(inputs.low_tariff_windows) or '(none)'}"
     )
     print(
         f"Eligible window:             {win_start_dt:%Y-%m-%d %H:%M} → {win_end_dt:%Y-%m-%d %H:%M} ({'ONLY' if inputs.prefer_window else 'preferred'})"

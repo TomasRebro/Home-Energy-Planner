@@ -128,12 +128,49 @@ LOW_TARIFF_WINDOWS: Tuple[Tuple[dt.time, dt.time], ...] = (
 )
 
 
+def parse_tariff_windows(spec: str) -> Tuple[Tuple[dt.time, dt.time], ...]:
+    """Parse "HH:MM-HH:MM,HH:MM-HH:MM" into low-tariff windows.
+
+    A window whose end is not after its start crosses midnight (e.g. "22:00-02:00").
+    Boundaries must be on a quarter hour so a 15-min slot never straddles a tariff
+    change. An empty string means no low-tariff windows (always high tariff).
+    """
+    windows: List[Tuple[dt.time, dt.time]] = []
+    for part in (spec or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})", part)
+        if not m:
+            raise ValueError(f"Invalid tariff window {part!r}, expected HH:MM-HH:MM")
+        start, end = parse_hhmm(m.group(1)), parse_hhmm(m.group(2))
+        for t in (start, end):
+            if t.minute % 15:
+                raise ValueError(
+                    f"Tariff window {part!r} must start and end on a quarter hour"
+                )
+        if start == end:
+            raise ValueError(f"Tariff window {part!r} has zero length")
+        windows.append((start, end))
+    return tuple(windows)
+
+
+def format_tariff_windows(windows: Tuple[Tuple[dt.time, dt.time], ...]) -> str:
+    return ",".join(f"{s:%H:%M}-{e:%H:%M}" for s, e in windows)
+
+
 def is_low_tariff(
     t: dt.time,
     windows: Tuple[Tuple[dt.time, dt.time], ...] = LOW_TARIFF_WINDOWS,
 ) -> bool:
-    """True if local time `t` falls inside one of the low-tariff windows [start, end)."""
-    return any(start <= t < end for start, end in windows)
+    """True if local time `t` falls inside one of the low-tariff windows [start, end).
+
+    A window with end <= start crosses midnight.
+    """
+    return any(
+        (start <= t < end) if start < end else (t >= start or t < end)
+        for start, end in windows
+    )
 
 
 def distribution_price_czk_per_mwh(
@@ -144,8 +181,8 @@ def distribution_price_czk_per_mwh(
 ) -> float:
     """Distribution cost for a slot starting at `start_local` (local wall-clock time).
 
-    Tariff boundaries are on :30, so a 15-min slot never straddles a boundary and
-    its start time determines the tariff for the whole slot.
+    Tariff boundaries are on quarter hours, so a 15-min slot never straddles a
+    boundary and its start time determines the tariff for the whole slot.
     """
     return (
         low_czk_per_mwh
