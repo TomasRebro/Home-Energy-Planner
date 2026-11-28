@@ -16,9 +16,6 @@ import sys
 import requests
 
 from planner import (
-    DISTRIBUTION_HIGH_CZK_PER_MWH,
-    DISTRIBUTION_LOW_CZK_PER_MWH,
-    LOW_TARIFF_WINDOWS,
     PlanningInputs,
     build_cnb_url,
     build_ote_url,
@@ -165,22 +162,22 @@ def _main() -> int:
     ap.add_argument(
         "--distribution-high-czk-per-mwh",
         type=float,
-        default=DISTRIBUTION_HIGH_CZK_PER_MWH,
-        help="High-tariff distribution cost added on top of the spot price.",
+        required=True,
+        help="High-tariff distribution cost (CZK/MWh) added on top of the spot price.",
     )
     ap.add_argument(
         "--distribution-low-czk-per-mwh",
         type=float,
-        default=DISTRIBUTION_LOW_CZK_PER_MWH,
-        help="Low-tariff distribution cost added on top of the spot price.",
+        required=True,
+        help="Low-tariff distribution cost (CZK/MWh) added on top of the spot price.",
     )
     ap.add_argument(
         "--low-tariff-windows",
-        default=format_tariff_windows(LOW_TARIFF_WINDOWS),
+        required=True,
         help=(
             "Low-tariff periods in local time, comma-separated HH:MM-HH:MM on quarter "
-            "hours (a window may cross midnight, e.g. 22:00-02:00). All other times are "
-            "high tariff. Default: %(default)s"
+            "hours, e.g. 00:30-04:30,11:30-15:30 (a window may cross midnight, e.g. "
+            "22:00-02:00). All other times are high tariff."
         ),
     )
     ap.add_argument("--charge-power-kw", type=float, default=3.0)

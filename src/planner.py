@@ -117,18 +117,12 @@ def read_excel_bytes(xlsx_bytes: bytes, **kwargs) -> pd.DataFrame:
 # Distribution tariff
 # -----------------------------
 
-# Distribution cost paid on top of the spot price (CZK/MWh).
-DISTRIBUTION_HIGH_CZK_PER_MWH = 2715.09
-DISTRIBUTION_LOW_CZK_PER_MWH = 271.40
-
-# Low-tariff periods in local time, as [start, end). Everything else is high tariff.
-LOW_TARIFF_WINDOWS: Tuple[Tuple[dt.time, dt.time], ...] = (
-    (dt.time(0, 30), dt.time(4, 30)),
-    (dt.time(11, 30), dt.time(15, 30)),
-)
+# Distribution cost is paid on top of the spot price (CZK/MWh): a low rate inside
+# the low-tariff windows (local time, [start, end)) and a high rate at all other times.
+TariffWindows = Tuple[Tuple[dt.time, dt.time], ...]
 
 
-def parse_tariff_windows(spec: str) -> Tuple[Tuple[dt.time, dt.time], ...]:
+def parse_tariff_windows(spec: str) -> TariffWindows:
     """Parse "HH:MM-HH:MM,HH:MM-HH:MM" into low-tariff windows.
 
     A window whose end is not after its start crosses midnight (e.g. "22:00-02:00").
@@ -155,14 +149,11 @@ def parse_tariff_windows(spec: str) -> Tuple[Tuple[dt.time, dt.time], ...]:
     return tuple(windows)
 
 
-def format_tariff_windows(windows: Tuple[Tuple[dt.time, dt.time], ...]) -> str:
+def format_tariff_windows(windows: TariffWindows) -> str:
     return ",".join(f"{s:%H:%M}-{e:%H:%M}" for s, e in windows)
 
 
-def is_low_tariff(
-    t: dt.time,
-    windows: Tuple[Tuple[dt.time, dt.time], ...] = LOW_TARIFF_WINDOWS,
-) -> bool:
+def is_low_tariff(t: dt.time, windows: TariffWindows) -> bool:
     """True if local time `t` falls inside one of the low-tariff windows [start, end).
 
     A window with end <= start crosses midnight.
@@ -175,9 +166,9 @@ def is_low_tariff(
 
 def distribution_price_czk_per_mwh(
     start_local: dt.datetime,
-    high_czk_per_mwh: float = DISTRIBUTION_HIGH_CZK_PER_MWH,
-    low_czk_per_mwh: float = DISTRIBUTION_LOW_CZK_PER_MWH,
-    windows: Tuple[Tuple[dt.time, dt.time], ...] = LOW_TARIFF_WINDOWS,
+    high_czk_per_mwh: float,
+    low_czk_per_mwh: float,
+    windows: TariffWindows,
 ) -> float:
     """Distribution cost for a slot starting at `start_local` (local wall-clock time).
 
@@ -469,16 +460,16 @@ class PlanningInputs:
     window_end: dt.time
     prefer_window: bool
 
+    # Distribution tariff added on top of the spot price
+    distribution_high_czk_per_mwh: float
+    distribution_low_czk_per_mwh: float
+    low_tariff_windows: TariffWindows
+
     # Policy knobs (same defaults as before)
     reserve_fraction: float = 0.10
     avg_consumption_kwh_per_h: float = 0.300
     dishwasher_consumption_kwh: float = 0.7
     daytime_load_kwh: float = 7.0
-
-    # Distribution tariff added on top of the spot price
-    distribution_high_czk_per_mwh: float = DISTRIBUTION_HIGH_CZK_PER_MWH
-    distribution_low_czk_per_mwh: float = DISTRIBUTION_LOW_CZK_PER_MWH
-    low_tariff_windows: Tuple[Tuple[dt.time, dt.time], ...] = LOW_TARIFF_WINDOWS
 
 
 @dataclass(frozen=True)
@@ -561,9 +552,9 @@ def build_slots_from_ote_df(
     ote_df: pd.DataFrame,
     tz: dt.tzinfo,
     eur_czk: float,
-    distribution_high_czk_per_mwh: float = DISTRIBUTION_HIGH_CZK_PER_MWH,
-    distribution_low_czk_per_mwh: float = DISTRIBUTION_LOW_CZK_PER_MWH,
-    low_tariff_windows: Tuple[Tuple[dt.time, dt.time], ...] = LOW_TARIFF_WINDOWS,
+    distribution_high_czk_per_mwh: float,
+    distribution_low_czk_per_mwh: float,
+    low_tariff_windows: TariffWindows,
 ) -> List["Slot"]:
     """Convert OTE dataframe (start, price_eur_per_mwh) into Slot list in CZK/MWh.
 
