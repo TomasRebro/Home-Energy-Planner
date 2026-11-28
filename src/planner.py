@@ -113,6 +113,47 @@ def read_excel_bytes(xlsx_bytes: bytes, **kwargs) -> pd.DataFrame:
     return pd.read_excel(BytesIO(xlsx_bytes), **kwargs)
 
 
+# -----------------------------
+# Distribution tariff
+# -----------------------------
+
+# Distribution cost paid on top of the spot price (CZK/MWh).
+DISTRIBUTION_HIGH_CZK_PER_MWH = 2715.09
+DISTRIBUTION_LOW_CZK_PER_MWH = 271.40
+
+# Low-tariff periods in local time, as [start, end). Everything else is high tariff.
+LOW_TARIFF_WINDOWS: Tuple[Tuple[dt.time, dt.time], ...] = (
+    (dt.time(0, 30), dt.time(4, 30)),
+    (dt.time(11, 30), dt.time(15, 30)),
+)
+
+
+def is_low_tariff(
+    t: dt.time,
+    windows: Tuple[Tuple[dt.time, dt.time], ...] = LOW_TARIFF_WINDOWS,
+) -> bool:
+    """True if local time `t` falls inside one of the low-tariff windows [start, end)."""
+    return any(start <= t < end for start, end in windows)
+
+
+def distribution_price_czk_per_mwh(
+    start_local: dt.datetime,
+    high_czk_per_mwh: float = DISTRIBUTION_HIGH_CZK_PER_MWH,
+    low_czk_per_mwh: float = DISTRIBUTION_LOW_CZK_PER_MWH,
+    windows: Tuple[Tuple[dt.time, dt.time], ...] = LOW_TARIFF_WINDOWS,
+) -> float:
+    """Distribution cost for a slot starting at `start_local` (local wall-clock time).
+
+    Tariff boundaries are on :30, so a 15-min slot never straddles a boundary and
+    its start time determines the tariff for the whole slot.
+    """
+    return (
+        low_czk_per_mwh
+        if is_low_tariff(start_local.time(), windows)
+        else high_czk_per_mwh
+    )
+
+
 def to_float(x) -> Optional[float]:
     try:
         if pd.isna(x):
@@ -384,6 +425,8 @@ class PlanningInputs:
     current_battery_state_kwh: float
     battery_capacity_kwh: float
     charge_power_kw: float
+    # Alert threshold on the total price (spot + distribution). Slots are chosen
+    # regardless; chosen slots above this are reported in slots_above_max_price.
     max_price_czk_per_mwh: float
     window_start: dt.time
     window_end: dt.time
@@ -394,6 +437,11 @@ class PlanningInputs:
     avg_consumption_kwh_per_h: float = 0.300
     dishwasher_consumption_kwh: float = 0.7
     daytime_load_kwh: float = 7.0
+
+    # Distribution tariff added on top of the spot price
+    distribution_high_czk_per_mwh: float = DISTRIBUTION_HIGH_CZK_PER_MWH
+    distribution_low_czk_per_mwh: float = DISTRIBUTION_LOW_CZK_PER_MWH
+    low_tariff_windows: Tuple[Tuple[dt.time, dt.time], ...] = LOW_TARIFF_WINDOWS
 
 
 @dataclass(frozen=True)
@@ -412,6 +460,9 @@ class PlanningResult:
     decision: PlanningDecision
     chosen_slots: List["Slot"]
     merged_slots: List["Slot"]
+    # Chosen slots whose total price exceeds max_price_czk_per_mwh, merged into
+    # contiguous intervals. They are still charged; this is only for alerting.
+    slots_above_max_price: List["Slot"]
 
 
 def compute_decision(
@@ -470,9 +521,18 @@ def compute_decision(
 
 
 def build_slots_from_ote_df(
-    ote_df: pd.DataFrame, tz: dt.tzinfo, eur_czk: float
+    ote_df: pd.DataFrame,
+    tz: dt.tzinfo,
+    eur_czk: float,
+    distribution_high_czk_per_mwh: float = DISTRIBUTION_HIGH_CZK_PER_MWH,
+    distribution_low_czk_per_mwh: float = DISTRIBUTION_LOW_CZK_PER_MWH,
+    low_tariff_windows: Tuple[Tuple[dt.time, dt.time], ...] = LOW_TARIFF_WINDOWS,
 ) -> List["Slot"]:
-    """Convert OTE dataframe (start, price_eur_per_mwh) into Slot list in CZK/MWh."""
+    """Convert OTE dataframe (start, price_eur_per_mwh) into Slot list in CZK/MWh.
+
+    Each slot's `price_czk_per_mwh` is the total price we pay: spot price converted
+    to CZK plus the distribution cost for that time of day.
+    """
     df = ote_df.copy()
     df["price_czk_per_mwh"] = df["price_eur_per_mwh"] * eur_czk
 
@@ -482,8 +542,21 @@ def build_slots_from_ote_df(
         if start.tzinfo is None:
             start = start.replace(tzinfo=tz)
         end = start + dt.timedelta(minutes=15)
-        p = float(row["price_czk_per_mwh"])
-        slots.append(Slot(start=start, end=end, price_czk_per_mwh=p))
+        spot = float(row["price_czk_per_mwh"])
+        distribution = distribution_price_czk_per_mwh(
+            start.astimezone(tz),
+            high_czk_per_mwh=distribution_high_czk_per_mwh,
+            low_czk_per_mwh=distribution_low_czk_per_mwh,
+            windows=low_tariff_windows,
+        )
+        slots.append(
+            Slot(
+                start=start,
+                end=end,
+                price_czk_per_mwh=spot + distribution,
+                distribution_czk_per_mwh=distribution,
+            )
+        )
     return slots
 
 
@@ -496,22 +569,25 @@ def plan_charging(
     """Pure planning function: prices + inputs -> selected slots."""
     decision = compute_decision(inputs, tz=tz, now_local=now_local)
 
-    slots_all = build_slots_from_ote_df(ote_df, tz=tz, eur_czk=inputs.eur_czk)
-
-    eligible_by_price = [
-        s for s in slots_all if s.price_czk_per_mwh <= inputs.max_price_czk_per_mwh
-    ]
+    slots_all = build_slots_from_ote_df(
+        ote_df,
+        tz=tz,
+        eur_czk=inputs.eur_czk,
+        distribution_high_czk_per_mwh=inputs.distribution_high_czk_per_mwh,
+        distribution_low_czk_per_mwh=inputs.distribution_low_czk_per_mwh,
+        low_tariff_windows=inputs.low_tariff_windows,
+    )
 
     win_start_dt, win_end_dt = daterange_window(
         inputs.plan_date, inputs.window_start, inputs.window_end, tz
     )
 
+    # No price filter: always charge in the cheapest slots (by total price incl.
+    # distribution). max_price_czk_per_mwh only flags expensive slots for alerting.
     in_window = [
-        s
-        for s in eligible_by_price
-        if (s.start >= win_start_dt and s.end <= win_end_dt)
+        s for s in slots_all if (s.start >= win_start_dt and s.end <= win_end_dt)
     ]
-    out_window = [s for s in eligible_by_price if s not in in_window]
+    out_window = [s for s in slots_all if s not in in_window]
 
     if decision.grid_charge_needed_kwh <= 0:
         chosen: List[Slot] = []
@@ -531,8 +607,15 @@ def plan_charging(
                 chosen = sorted(chosen + extra, key=lambda s: s.start)
 
     merged = merge_contiguous_slots(chosen)
+    above_max = merge_contiguous_slots(
+        [s for s in chosen if s.price_czk_per_mwh > inputs.max_price_czk_per_mwh]
+    )
     return PlanningResult(
-        inputs=inputs, decision=decision, chosen_slots=chosen, merged_slots=merged
+        inputs=inputs,
+        decision=decision,
+        chosen_slots=chosen,
+        merged_slots=merged,
+        slots_above_max_price=above_max,
     )
 
 
@@ -568,7 +651,13 @@ def load_inputs_file(path: str, default_plan_date: dt.date) -> Dict[str, Any]:
 class Slot:
     start: dt.datetime
     end: dt.datetime
+    # Total price we pay: spot + distribution
     price_czk_per_mwh: float
+    distribution_czk_per_mwh: float = 0.0
+
+    @property
+    def spot_price_czk_per_mwh(self) -> float:
+        return self.price_czk_per_mwh - self.distribution_czk_per_mwh
 
     @property
     def price_czk_per_kwh(self) -> float:
@@ -598,27 +687,27 @@ def merge_contiguous_slots(chosen: List[Slot]) -> List[Slot]:
     if not chosen:
         return []
     merged: List[Slot] = []
-    # Track the current group of contiguous slots
-    group_start = chosen[0].start
-    group_end = chosen[0].end
-    group_prices = [chosen[0].price_czk_per_mwh]
 
+    def finalize(group: List[Slot]) -> Slot:
+        n = len(group)
+        return Slot(
+            start=group[0].start,
+            end=group[-1].end,
+            price_czk_per_mwh=sum(s.price_czk_per_mwh for s in group) / n,
+            distribution_czk_per_mwh=sum(s.distribution_czk_per_mwh for s in group) / n,
+        )
+
+    # Track the current group of contiguous slots
+    group = [chosen[0]]
     for s in chosen[1:]:
-        if s.start == group_end:
+        if s.start == group[-1].end:
             # Contiguous slot - merge into current group
-            group_end = s.end
-            group_prices.append(s.price_czk_per_mwh)
+            group.append(s)
         else:
             # Not contiguous - finalize current group and start new one
-            avg_price = sum(group_prices) / len(group_prices)
-            merged.append(
-                Slot(start=group_start, end=group_end, price_czk_per_mwh=avg_price)
-            )
-            group_start = s.start
-            group_end = s.end
-            group_prices = [s.price_czk_per_mwh]
+            merged.append(finalize(group))
+            group = [s]
 
     # Add the last group
-    avg_price = sum(group_prices) / len(group_prices)
-    merged.append(Slot(start=group_start, end=group_end, price_czk_per_mwh=avg_price))
+    merged.append(finalize(group))
     return merged
