@@ -5,11 +5,19 @@ import pytest
 
 from planner import (
     PlanningInputs,
+    build_slots_from_ote_df,
     compute_decision,
+    is_low_tariff,
+    parse_tariff_windows,
     load_cnb_eur_czk_rate,
     load_ote_15min_prices_eur_per_mwh,
     plan_charging,
 )
+
+# Distribution tariff used by the tests (CZK/MWh on top of the spot price)
+HIGH = 2715.09
+LOW = 271.40
+WINDOWS = parse_tariff_windows("00:30-04:30,11:30-15:30")
 
 
 class TestOTELoading:
@@ -116,6 +124,9 @@ class TestDecisionComputation:
             window_start=dt.time(0, 0),
             window_end=dt.time(6, 0),
             prefer_window=False,
+            distribution_high_czk_per_mwh=HIGH,
+            distribution_low_czk_per_mwh=LOW,
+            low_tariff_windows=WINDOWS,
         )
 
         # Set now to early morning so we have time until 9am
@@ -141,6 +152,9 @@ class TestDecisionComputation:
             window_start=dt.time(0, 0),
             window_end=dt.time(6, 0),
             prefer_window=False,
+            distribution_high_czk_per_mwh=HIGH,
+            distribution_low_czk_per_mwh=LOW,
+            low_tariff_windows=WINDOWS,
         )
 
         now = dt.datetime(2026, 1, 5, 2, 0, tzinfo=prague_tz)
@@ -180,6 +194,9 @@ class TestPlanning:
             window_start=dt.time(0, 0),
             window_end=dt.time(6, 0),
             prefer_window=False,
+            distribution_high_czk_per_mwh=HIGH,
+            distribution_low_czk_per_mwh=LOW,
+            low_tariff_windows=WINDOWS,
         )
 
         # Run planning
@@ -202,15 +219,27 @@ class TestPlanning:
         assert len(result.chosen_slots) == 15, (
             "Should have chosen slots if charging needed"
         )
-        assert len(result.merged_slots) == 15, (
-            "Should have merged slots if charging needed"
-        )
+        # The 15 cheapest slots are all in the night low tariff (00:30-04:30); only the
+        # most expensive low-tariff slot (02:00-02:15) is skipped.
+        assert all(is_low_tariff(s.start.time(), WINDOWS) for s in result.chosen_slots)
+        assert [
+            (f"{s.start:%H:%M}", f"{s.end:%H:%M}") for s in result.merged_slots
+        ] == [
+            ("00:30", "02:00"),
+            ("02:15", "04:30"),
+        ]
 
-        # Verify slot prices are within max price
-        for slot in result.chosen_slots:
-            assert slot.price_czk_per_mwh <= inputs.max_price_czk_per_mwh, (
-                f"Slot price {slot.price_czk_per_mwh} exceeds max {inputs.max_price_czk_per_mwh}"
-            )
+        # max price doesn't filter slots; chosen slots above it are flagged
+        assert result.slots_above_max_price, "Some chosen slots exceed 2600 CZK/MWh"
+        flagged = [
+            s
+            for s in result.chosen_slots
+            if s.price_czk_per_mwh > inputs.max_price_czk_per_mwh
+        ]
+        assert (
+            sum((s.end - s.start).total_seconds() for s in result.slots_above_max_price)
+            == len(flagged) * 15 * 60
+        )
 
     def test_plan_charging_no_charging_needed(
         self,
@@ -237,6 +266,9 @@ class TestPlanning:
             window_start=dt.time(0, 0),
             window_end=dt.time(6, 0),
             prefer_window=False,
+            distribution_high_czk_per_mwh=HIGH,
+            distribution_low_czk_per_mwh=LOW,
+            low_tariff_windows=WINDOWS,
         )
 
         now = dt.datetime(2026, 1, 5, 1, 0, tzinfo=prague_tz)
@@ -278,6 +310,9 @@ class TestPlanning:
             window_start=dt.time(0, 0),
             window_end=dt.time(6, 0),
             prefer_window=True,  # Only charge in window
+            distribution_high_czk_per_mwh=HIGH,
+            distribution_low_czk_per_mwh=LOW,
+            low_tariff_windows=WINDOWS,
         )
 
         now = dt.datetime(2026, 1, 5, 1, 0, tzinfo=prague_tz)
@@ -300,3 +335,179 @@ class TestPlanning:
                 assert window_start_dt <= slot.start < window_end_dt, (
                     f"Slot {slot.start} should be within window when prefer_window=True"
                 )
+
+
+class TestDistributionTariff:
+    """Test that distribution costs are added on top of the spot price."""
+
+    @pytest.mark.parametrize(
+        "hhmm, expected_low",
+        [
+            ((0, 15), False),
+            ((0, 30), True),
+            ((4, 15), True),
+            ((4, 30), False),
+            ((11, 15), False),
+            ((11, 30), True),
+            ((15, 15), True),
+            ((15, 30), False),
+            ((23, 45), False),
+        ],
+    )
+    def test_is_low_tariff_boundaries(self, hhmm, expected_low):
+        assert is_low_tariff(dt.time(*hhmm), WINDOWS) is expected_low
+
+    def test_slot_price_includes_distribution(
+        self, cheap_night_expensive_day_ote_xlsx_path, prague_tz
+    ):
+        ote_df = load_ote_15min_prices_eur_per_mwh(
+            cheap_night_expensive_day_ote_xlsx_path, tz=prague_tz
+        )
+        eur_czk = 25.0
+        slots = build_slots_from_ote_df(
+            ote_df,
+            tz=prague_tz,
+            eur_czk=eur_czk,
+            distribution_high_czk_per_mwh=HIGH,
+            distribution_low_czk_per_mwh=LOW,
+            low_tariff_windows=WINDOWS,
+        )
+
+        assert len(slots) == len(ote_df)
+        for slot, spot_eur in zip(slots, ote_df["price_eur_per_mwh"]):
+            expected_dist = LOW if is_low_tariff(slot.start.time(), WINDOWS) else HIGH
+            assert slot.distribution_czk_per_mwh == expected_dist
+            assert slot.spot_price_czk_per_mwh == pytest.approx(spot_eur * eur_czk)
+            assert slot.price_czk_per_mwh == pytest.approx(
+                spot_eur * eur_czk + expected_dist
+            )
+
+        low_count = sum(1 for s in slots if is_low_tariff(s.start.time(), WINDOWS))
+        assert low_count == 32, "8 hours of low tariff = 32 slots"
+
+
+class TestMaxPriceAlert:
+    """max_price_czk_per_mwh only flags expensive slots, it never blocks charging."""
+
+    def _inputs(self, eur_czk, max_price):
+        return PlanningInputs(
+            plan_date=dt.date(2026, 1, 16),
+            eur_czk=eur_czk,
+            pv_kwh=3.0,
+            current_battery_state_kwh=6.0,
+            battery_capacity_kwh=14.2,
+            charge_power_kw=3.0,
+            max_price_czk_per_mwh=max_price,
+            window_start=dt.time(0, 0),
+            window_end=dt.time(6, 0),
+            prefer_window=False,
+            distribution_high_czk_per_mwh=HIGH,
+            distribution_low_czk_per_mwh=LOW,
+            low_tariff_windows=WINDOWS,
+        )
+
+    def test_charges_even_when_all_slots_above_max(
+        self, cheap_night_expensive_day_ote_xlsx_path, prague_tz
+    ):
+        ote_df = load_ote_15min_prices_eur_per_mwh(
+            cheap_night_expensive_day_ote_xlsx_path, tz=prague_tz
+        )
+        inputs = self._inputs(eur_czk=24.275, max_price=100.0)
+        now = dt.datetime(2026, 1, 15, 20, 0, tzinfo=prague_tz)
+        result = plan_charging(ote_df, inputs, tz=prague_tz, now_local=now)
+
+        assert result.chosen_slots, "Should still charge in the cheapest slots"
+        assert result.slots_above_max_price == result.merged_slots
+
+    def test_no_alert_when_all_slots_below_max(
+        self, cheap_night_expensive_day_ote_xlsx_path, prague_tz
+    ):
+        ote_df = load_ote_15min_prices_eur_per_mwh(
+            cheap_night_expensive_day_ote_xlsx_path, tz=prague_tz
+        )
+        inputs = self._inputs(eur_czk=24.275, max_price=100_000.0)
+        now = dt.datetime(2026, 1, 15, 20, 0, tzinfo=prague_tz)
+        result = plan_charging(ote_df, inputs, tz=prague_tz, now_local=now)
+
+        assert result.chosen_slots
+        assert result.slots_above_max_price == []
+
+
+class TestConfigurableTariffWindows:
+    """Low-tariff windows are configurable; everything else is high tariff."""
+
+    def test_parse_default_spec(self):
+        assert parse_tariff_windows("00:30-04:30, 11:30-15:30") == (
+            (dt.time(0, 30), dt.time(4, 30)),
+            (dt.time(11, 30), dt.time(15, 30)),
+        )
+
+    def test_parse_empty_means_always_high(self):
+        assert parse_tariff_windows("") == ()
+        assert not is_low_tariff(dt.time(2, 0), ())
+
+    @pytest.mark.parametrize(
+        "spec", ["0030-0430", "00:30-04:20", "01:00-01:00", "25:00-26:00"]
+    )
+    def test_parse_rejects_invalid(self, spec):
+        with pytest.raises(ValueError):
+            parse_tariff_windows(spec)
+
+    @pytest.mark.parametrize(
+        "hhmm, expected_low",
+        [
+            ((21, 45), False),
+            ((22, 0), True),
+            ((23, 45), True),
+            ((1, 45), True),
+            ((2, 0), False),
+        ],
+    )
+    def test_window_crossing_midnight(self, hhmm, expected_low):
+        windows = parse_tariff_windows("22:00-02:00")
+        assert is_low_tariff(dt.time(*hhmm), windows) is expected_low
+
+    def test_planner_uses_custom_windows(
+        self, cheap_night_expensive_day_ote_xlsx_path, prague_tz
+    ):
+        ote_df = load_ote_15min_prices_eur_per_mwh(
+            cheap_night_expensive_day_ote_xlsx_path, tz=prague_tz
+        )
+        inputs = PlanningInputs(
+            plan_date=dt.date(2026, 1, 16),
+            eur_czk=24.275,
+            pv_kwh=3.0,
+            current_battery_state_kwh=6.0,
+            battery_capacity_kwh=14.2,
+            charge_power_kw=3.0,
+            max_price_czk_per_mwh=6000.0,
+            window_start=dt.time(0, 0),
+            window_end=dt.time(6, 0),
+            prefer_window=False,
+            distribution_high_czk_per_mwh=HIGH,
+            distribution_low_czk_per_mwh=LOW,
+            low_tariff_windows=parse_tariff_windows("04:00-06:00"),
+        )
+        now = dt.datetime(2026, 1, 15, 20, 0, tzinfo=prague_tz)
+        result = plan_charging(ote_df, inputs, tz=prague_tz, now_local=now)
+
+        # The 8 low-tariff slots (04:00-06:00) are all chosen before high-tariff ones
+        assert len(result.chosen_slots) > 8
+        low = [
+            s
+            for s in result.chosen_slots
+            if is_low_tariff(s.start.time(), inputs.low_tariff_windows)
+        ]
+        assert [(f"{s.start:%H:%M}") for s in low] == [
+            "04:00",
+            "04:15",
+            "04:30",
+            "04:45",
+            "05:00",
+            "05:15",
+            "05:30",
+            "05:45",
+        ]
+        for s in result.chosen_slots:
+            expected = LOW if s in low else HIGH
+            assert s.distribution_czk_per_mwh == expected

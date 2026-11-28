@@ -20,11 +20,13 @@ from planner import (
     build_cnb_url,
     build_ote_url,
     daterange_window,
+    format_tariff_windows,
     load_cnb_eur_czk_rate,
     load_ha_entity_state,
     load_inputs_file,
     load_ote_15min_prices_eur_per_mwh,
     parse_hhmm,
+    parse_tariff_windows,
     plan_charging,
     prague_tz,
 )
@@ -151,8 +153,32 @@ def _main() -> int:
     ap.add_argument(
         "--max-price-czk-per-mwh",
         type=float,
-        default=2708.0,
-        help="Do not charge above this price.",
+        default=6000.0,
+        help=(
+            "Alert threshold on the total price (spot + distribution). The cheapest slots "
+            "are always used; if any of them is above this, the push notification warns about it."
+        ),
+    )
+    ap.add_argument(
+        "--distribution-high-czk-per-mwh",
+        type=float,
+        required=True,
+        help="High-tariff distribution cost (CZK/MWh) added on top of the spot price.",
+    )
+    ap.add_argument(
+        "--distribution-low-czk-per-mwh",
+        type=float,
+        required=True,
+        help="Low-tariff distribution cost (CZK/MWh) added on top of the spot price.",
+    )
+    ap.add_argument(
+        "--low-tariff-windows",
+        required=True,
+        help=(
+            "Low-tariff periods in local time, comma-separated HH:MM-HH:MM on quarter "
+            "hours, e.g. 00:30-04:30,11:30-15:30 (a window may cross midnight, e.g. "
+            "22:00-02:00). All other times are high tariff."
+        ),
     )
     ap.add_argument("--charge-power-kw", type=float, default=3.0)
     ap.add_argument("--battery-capacity-kwh", type=float, default=14.2)
@@ -299,6 +325,9 @@ def _main() -> int:
         window_start=wstart,
         window_end=wend,
         prefer_window=bool(args.prefer_window),
+        distribution_high_czk_per_mwh=args.distribution_high_czk_per_mwh,
+        distribution_low_czk_per_mwh=args.distribution_low_czk_per_mwh,
+        low_tariff_windows=parse_tariff_windows(args.low_tariff_windows),
     )
 
     result = plan_charging(ote_df=ote_df, inputs=inputs, tz=tz)
@@ -323,7 +352,13 @@ def _main() -> int:
     print(f"Forecast PV tomorrow:        {inputs.pv_kwh:.2f} kWh")
     print(f"Charge power:                {inputs.charge_power_kw:.2f} kW")
     print(
-        f"Max price:                   {inputs.max_price_czk_per_mwh:.2f} CZK/MWh ({inputs.max_price_czk_per_mwh / 1000:.4f} CZK/kWh)"
+        f"Max price (alert):           {inputs.max_price_czk_per_mwh:.2f} CZK/MWh ({inputs.max_price_czk_per_mwh / 1000:.4f} CZK/kWh, incl. distribution)"
+    )
+    print(
+        f"Distribution high / low:     {inputs.distribution_high_czk_per_mwh:.2f} / {inputs.distribution_low_czk_per_mwh:.2f} CZK/MWh"
+    )
+    print(
+        f"Low-tariff windows:          {format_tariff_windows(inputs.low_tariff_windows) or '(none)'}"
     )
     print(
         f"Eligible window:             {win_start_dt:%Y-%m-%d %H:%M} → {win_end_dt:%Y-%m-%d %H:%M} ({'ONLY' if inputs.prefer_window else 'preferred'})"
@@ -366,6 +401,7 @@ def _main() -> int:
     for s in result.chosen_slots:
         print(
             f"- {s.start:%Y-%m-%d %H:%M} → {s.end:%H:%M}  |  {s.price_czk_per_mwh:8.2f} CZK/MWh  ({s.price_czk_per_kwh:.4f} CZK/kWh)"
+            f"  = spot {s.spot_price_czk_per_mwh:.2f} + distribution {s.distribution_czk_per_mwh:.2f}"
         )
 
     print("\n📌 Merged intervals (easier to execute):")
@@ -390,8 +426,21 @@ def _main() -> int:
         f"Slots selected:              {len(result.chosen_slots)} (≈ {planned_kwh:.2f} kWh at {kwh_per_slot:.2f} kWh/slot)"
     )
     print(
-        f"Average selected price:      {avg_price_czk_per_mwh:.2f} CZK/MWh ({avg_price_czk_per_mwh / 1000:.4f} CZK/kWh)"
+        f"Average selected price:      {avg_price_czk_per_mwh:.2f} CZK/MWh ({avg_price_czk_per_mwh / 1000:.4f} CZK/kWh, incl. distribution)"
     )
+
+    above_max_text = ""
+    if result.slots_above_max_price:
+        above_max_lines = "\n".join(
+            f"• {s.start:%H:%M} - {s.end:%H:%M} ({s.price_czk_per_mwh:.2f} CZK/MWh)"
+            for s in result.slots_above_max_price
+        )
+        above_max_text = (
+            f"⚠️ Some charging is above max price "
+            f"{inputs.max_price_czk_per_mwh:.2f} CZK/MWh "
+            f"(still the cheapest available):\n{above_max_lines}"
+        )
+        print(f"\n{above_max_text}")
 
     if args.charger_switch:
         if not args.ha_base_url or not args.ha_token:
@@ -451,6 +500,8 @@ def _main() -> int:
         f"Total charging time: {total_time_str}\n\n"
         f"Time slots:\n{slots_text}"
     )
+    if above_max_text:
+        notification_msg += f"\n\n{above_max_text}"
 
     send_pushover_notification(
         message=notification_msg, title=f"⚡ Charging plan for {plan_date.isoformat()}"
