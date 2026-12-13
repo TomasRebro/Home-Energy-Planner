@@ -12,9 +12,10 @@ Default goal:
 If tomorrow PV forecast can fill the battery from current energy to full, do NOT charge from grid.
 Otherwise, charge only the *deficit* at the cheapest eligible 15-min slots (by default overnight).
 
-With a fixed energy price, charging is planned only inside the night window: the
-night low-tariff slots first, then the remaining (high-tariff) night slots if the
-low tariff isn't long enough. The daytime low tariff is never used.
+With a fixed energy price, charging is planned only in the night low-tariff slots
+(low distribution tariff inside the night window). Whatever doesn't fit there is not
+planned: it's cheaper to draw it from the grid on demand. The daytime low tariff is
+never used.
 
 Example:
 python planner.py \
@@ -472,8 +473,8 @@ class PlanningInputs:
     low_tariff_windows: TariffWindows
 
     # Fixed energy price (CZK/MWh, excl. distribution). When set, OTE spot prices are
-    # not used and charging is planned only inside the window_start..window_end night
-    # window (prefer_window is implied).
+    # not used and charging is planned only in low-tariff slots inside the
+    # window_start..window_end night window; nothing else is ever used.
     fixed_price_czk_per_mwh: Optional[float] = None
 
     # Policy knobs (same defaults as before)
@@ -502,9 +503,9 @@ class PlanningResult:
     # Chosen slots whose total price exceeds max_price_czk_per_mwh, merged into
     # contiguous intervals. They are still charged; this is only for alerting.
     slots_above_max_price: List["Slot"]
-    # Chosen slots outside the low-tariff windows (high distribution rate), merged
-    # into contiguous intervals. Informational, for alerting.
-    slots_high_tariff: List["Slot"]
+    # Grid charge needed that the chosen slots don't cover (eligible slots ran out).
+    # That energy is simply drawn from the grid on demand.
+    unplanned_kwh: float
 
 
 def compute_decision(
@@ -661,19 +662,22 @@ def plan_charging(
     # No price filter: always charge in the cheapest slots (by total price incl.
     # distribution). max_price_czk_per_mwh only flags expensive slots for alerting.
     if inputs.fixed_price_czk_per_mwh is not None:
-        # Fixed price: only the night window is eligible. Inside it the low-tariff
-        # slots are cheapest, so they are used first; high-tariff night slots only
-        # if the low tariff is too short. Nothing outside the window (in particular
-        # the daytime low tariff) is ever used.
-        in_window = build_fixed_price_slots(
-            win_start_dt,
-            win_end_dt,
-            tz=tz,
-            fixed_price_czk_per_mwh=inputs.fixed_price_czk_per_mwh,
-            distribution_high_czk_per_mwh=inputs.distribution_high_czk_per_mwh,
-            distribution_low_czk_per_mwh=inputs.distribution_low_czk_per_mwh,
-            low_tariff_windows=inputs.low_tariff_windows,
-        )
+        # Fixed price: only the night low-tariff slots are eligible. Charging at the
+        # high tariff, or in the daytime low tariff, costs the same as using grid
+        # power on demand, so whatever doesn't fit is left unplanned.
+        in_window = [
+            s
+            for s in build_fixed_price_slots(
+                win_start_dt,
+                win_end_dt,
+                tz=tz,
+                fixed_price_czk_per_mwh=inputs.fixed_price_czk_per_mwh,
+                distribution_high_czk_per_mwh=inputs.distribution_high_czk_per_mwh,
+                distribution_low_czk_per_mwh=inputs.distribution_low_czk_per_mwh,
+                low_tariff_windows=inputs.low_tariff_windows,
+            )
+            if is_low_tariff(s.start.time(), inputs.low_tariff_windows)
+        ]
         out_window: List[Slot] = []
     else:
         if ote_df is None or inputs.eur_czk is None:
@@ -712,22 +716,15 @@ def plan_charging(
     above_max = merge_contiguous_slots(
         [s for s in chosen if s.price_czk_per_mwh > inputs.max_price_czk_per_mwh]
     )
-    high_tariff = merge_contiguous_slots(
-        [
-            s
-            for s in chosen
-            if not is_low_tariff(
-                s.start.astimezone(tz).time(), inputs.low_tariff_windows
-            )
-        ]
-    )
+    planned_kwh = len(chosen) * inputs.charge_power_kw * 0.25
+    unplanned_kwh = max(0.0, decision.grid_charge_needed_kwh - planned_kwh)
     return PlanningResult(
         inputs=inputs,
         decision=decision,
         chosen_slots=chosen,
         merged_slots=merged,
         slots_above_max_price=above_max,
-        slots_high_tariff=high_tariff,
+        unplanned_kwh=unplanned_kwh,
     )
 
 

@@ -515,7 +515,7 @@ class TestConfigurableTariffWindows:
 
 
 class TestFixedPrice:
-    """Fixed energy price: plan only in the night window, low tariff first."""
+    """Fixed energy price: plan only in the night low tariff, nothing else."""
 
     FIXED = 3000.0
 
@@ -551,39 +551,26 @@ class TestFixedPrice:
             assert s.start.date() == inputs.plan_date
             assert s.distribution_czk_per_mwh == LOW
             assert s.price_czk_per_mwh == pytest.approx(self.FIXED + LOW)
-        assert result.slots_high_tariff == []
+        assert result.unplanned_kwh == 0.0
         assert result.slots_above_max_price == []
 
-    def test_falls_back_to_high_tariff_night_slots_not_daytime_low(self, prague_tz):
-        # Empty battery, no PV: needs more than the 4h (12 kWh) night low tariff
-        inputs = self._inputs(current_kwh=0.0)
+    def test_does_not_charge_outside_night_low_tariff(self, prague_tz):
+        # Empty battery, no PV: needs more than the 4h (12 kWh) night low tariff.
+        # The rest is left unplanned (drawn from the grid on demand), not charged
+        # in high-tariff night slots or the daytime low tariff.
+        inputs = self._inputs(current_kwh=0.0, prefer_window=False)
         now = dt.datetime(2026, 1, 15, 20, 0, tzinfo=prague_tz)
         result = plan_charging(None, inputs, tz=prague_tz, now_local=now)
 
-        night_start = dt.datetime(2026, 1, 16, 0, 0, tzinfo=prague_tz)
-        night_end = dt.datetime(2026, 1, 16, 6, 0, tzinfo=prague_tz)
         assert result.decision.grid_charge_needed_kwh > 12.0
-        assert all(
-            night_start <= s.start and s.end <= night_end for s in result.chosen_slots
+        assert len(result.chosen_slots) == 16, "exactly the night low tariff"
+        assert [
+            (f"{s.start:%H:%M}", f"{s.end:%H:%M}") for s in result.merged_slots
+        ] == [("00:30", "04:30")]
+        assert all(s.distribution_czk_per_mwh == LOW for s in result.chosen_slots)
+        assert result.unplanned_kwh == pytest.approx(
+            result.decision.grid_charge_needed_kwh - 12.0
         )
-        low = [s for s in result.chosen_slots if s.distribution_czk_per_mwh == LOW]
-        assert len(low) == 16, "the whole night low tariff is used first"
-        assert result.slots_high_tariff, "the rest is flagged as high tariff"
-        assert all(
-            s.distribution_czk_per_mwh == HIGH
-            for s in result.chosen_slots
-            if s not in low
-        )
-
-    def test_never_spills_outside_night_window(self, prague_tz):
-        # Even without prefer_window and with more need than the night can cover,
-        # the daytime low tariff is not used.
-        inputs = self._inputs(current_kwh=0.0, capacity=40.0, prefer_window=False)
-        now = dt.datetime(2026, 1, 15, 20, 0, tzinfo=prague_tz)
-        result = plan_charging(None, inputs, tz=prague_tz, now_local=now)
-
-        assert len(result.chosen_slots) == 24, "all 6h of the night window"
-        assert all(s.start.hour < 6 for s in result.chosen_slots)
 
     def test_no_charging_needed(self, prague_tz):
         inputs = self._inputs(current_kwh=12.0, pv_kwh=20.0)

@@ -159,9 +159,9 @@ def _main() -> int:
         default=None,
         help=(
             "Fixed energy price (CZK/MWh, excl. distribution). When set, OTE spot prices "
-            "and the CNB rate are not downloaded, and charging is planned only inside "
-            "--window-start..--window-end: night low-tariff slots first, then the other "
-            "night slots if needed. The daytime low tariff is never used."
+            "and the CNB rate are not downloaded, and charging is planned only in the "
+            "low-tariff slots inside --window-start..--window-end. Whatever doesn't fit "
+            "there is drawn from the grid on demand. The daytime low tariff is never used."
         ),
     )
     ap.add_argument(
@@ -390,7 +390,7 @@ def _main() -> int:
         f"Low-tariff windows:          {format_tariff_windows(inputs.low_tariff_windows) or '(none)'}"
     )
     print(
-        f"Eligible window:             {win_start_dt:%Y-%m-%d %H:%M} → {win_end_dt:%Y-%m-%d %H:%M} ({'ONLY' if inputs.prefer_window or not use_spot else 'preferred'})"
+        f"Eligible window:             {win_start_dt:%Y-%m-%d %H:%M} → {win_end_dt:%Y-%m-%d %H:%M} ({'low tariff ONLY' if not use_spot else 'ONLY' if inputs.prefer_window else 'preferred'})"
     )
 
     print("\n=== Decision ===")
@@ -471,16 +471,13 @@ def _main() -> int:
         )
         print(f"\n{above_max_text}")
 
-    high_tariff_text = ""
-    if result.slots_high_tariff:
-        high_tariff_lines = "\n".join(
-            f"• {s.start:%H:%M} - {s.end:%H:%M} ({s.price_czk_per_mwh:.2f} CZK/MWh)"
-            for s in result.slots_high_tariff
+    unplanned_text = ""
+    if result.unplanned_kwh > 1e-9:
+        unplanned_text = (
+            f"ℹ️ {result.unplanned_kwh:.2f} kWh doesn't fit in the charging window; "
+            f"it will be drawn from the grid on demand."
         )
-        high_tariff_text = (
-            f"ℹ️ Charging outside the low distribution tariff:\n{high_tariff_lines}"
-        )
-        print(f"\n{high_tariff_text}")
+        print(f"\n{unplanned_text}")
 
     if args.charger_switch:
         if not args.ha_base_url or not args.ha_token:
@@ -542,8 +539,8 @@ def _main() -> int:
     )
     if above_max_text:
         notification_msg += f"\n\n{above_max_text}"
-    if high_tariff_text:
-        notification_msg += f"\n\n{high_tariff_text}"
+    if unplanned_text:
+        notification_msg += f"\n\n{unplanned_text}"
 
     send_pushover_notification(
         message=notification_msg, title=f"⚡ Charging plan for {plan_date.isoformat()}"
