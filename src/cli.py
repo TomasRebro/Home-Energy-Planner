@@ -116,7 +116,10 @@ def _main() -> int:
     tz = prague_tz()
 
     ap = argparse.ArgumentParser(
-        description="Plan overnight battery charging from OTE 15-min spot prices."
+        description=(
+            "Plan overnight battery charging, at a fixed energy price or from OTE "
+            "15-min spot prices, plus distribution costs."
+        )
     )
     ap.add_argument(
         "--date",
@@ -150,6 +153,17 @@ def _main() -> int:
         help="Override EUR→CZK exchange rate. Useful for tests.",
     )
 
+    ap.add_argument(
+        "--fixed-price-czk-per-mwh",
+        type=float,
+        default=None,
+        help=(
+            "Fixed energy price (CZK/MWh, excl. distribution). When set, OTE spot prices "
+            "and the CNB rate are not downloaded, and charging is planned only in the "
+            "low-tariff slots inside --window-start..--window-end. Whatever doesn't fit "
+            "there is drawn from the grid on demand. The daytime low tariff is never used."
+        ),
+    )
     ap.add_argument(
         "--max-price-czk-per-mwh",
         type=float,
@@ -244,7 +258,10 @@ def _main() -> int:
     else:
         plan_date = (now + dt.timedelta(days=1)).date()
 
-    # URLs (or local paths)
+    fixed_price = args.fixed_price_czk_per_mwh
+    use_spot = fixed_price is None
+
+    # URLs (or local paths); only used for spot pricing
     ote_url = args.ote_url or build_ote_url(plan_date)
     cnb_url = args.cnb_url or build_cnb_url(
         now.date()
@@ -260,8 +277,9 @@ def _main() -> int:
             )
             return 2
 
-    # Always load prices first
-    ote_df = load_ote_15min_prices_eur_per_mwh(ote_url, tz=tz)
+    # Load spot prices first (not needed with a fixed price)
+    ote_df = load_ote_15min_prices_eur_per_mwh(ote_url, tz=tz) if use_spot else None
+    eur_czk = None
 
     if use_local_inputs:
         data = load_inputs_file(args.inputs_file, default_plan_date=plan_date)
@@ -277,22 +295,25 @@ def _main() -> int:
             )
         )
 
-        if args.eur_czk is not None:
-            eur_czk = float(args.eur_czk)
-        elif "eur_czk" in data:
-            eur_czk = float(data["eur_czk"])
-        else:
-            eur_czk = load_cnb_eur_czk_rate(cnb_url, plan_date)
+        if use_spot:
+            if args.eur_czk is not None:
+                eur_czk = float(args.eur_czk)
+            elif "eur_czk" in data:
+                eur_czk = float(data["eur_czk"])
+            else:
+                eur_czk = load_cnb_eur_czk_rate(cnb_url, plan_date)
 
         # Optional plan_date override inside inputs file
         if isinstance(data.get("plan_date"), dt.date):
             plan_date = data["plan_date"]
             ote_url = args.ote_url or build_ote_url(plan_date)
-            ote_df = load_ote_15min_prices_eur_per_mwh(ote_url, tz=tz)
+            if use_spot:
+                ote_df = load_ote_15min_prices_eur_per_mwh(ote_url, tz=tz)
 
         print(f"PV forecast tomorrow (inputs): {pv_kwh:.2f} kWh")
         print(f"Current battery state (inputs): {current_battery_state:.2f} kWh")
-        print(f"EUR→CZK rate used: {eur_czk:.4f}")
+        if use_spot:
+            print(f"EUR→CZK rate used: {eur_czk:.4f}")
 
     else:
         pv_kwh = float(
@@ -307,8 +328,9 @@ def _main() -> int:
             )
         )
         print(f"Current battery state (HA): {current_battery_state:.2f} kWh")
-        eur_czk = load_cnb_eur_czk_rate(cnb_url, plan_date)
-        print(f"EUR→CZK rate used: {eur_czk:.4f}")
+        if use_spot:
+            eur_czk = load_cnb_eur_czk_rate(cnb_url, plan_date)
+            print(f"EUR→CZK rate used: {eur_czk:.4f}")
 
     # Run the pure planner
     wstart = parse_hhmm(args.window_start)
@@ -328,6 +350,7 @@ def _main() -> int:
         distribution_high_czk_per_mwh=args.distribution_high_czk_per_mwh,
         distribution_low_czk_per_mwh=args.distribution_low_czk_per_mwh,
         low_tariff_windows=parse_tariff_windows(args.low_tariff_windows),
+        fixed_price_czk_per_mwh=fixed_price,
     )
 
     result = plan_charging(ote_df=ote_df, inputs=inputs, tz=tz)
@@ -344,9 +367,15 @@ def _main() -> int:
     # Report
     print("\n=== Inputs ===")
     print(f"Plan date (local):           {plan_date.isoformat()}")
-    print(f"OTE URL/path:                {ote_url}")
-    print(f"CNB URL/path:                {cnb_url}")
-    print(f"EUR→CZK rate used:           {eur_czk:.4f}")
+    if use_spot:
+        print("Energy price:                OTE spot")
+        print(f"OTE URL/path:                {ote_url}")
+        print(f"CNB URL/path:                {cnb_url}")
+        print(f"EUR→CZK rate used:           {eur_czk:.4f}")
+    else:
+        print(
+            f"Energy price:                fixed {fixed_price:.2f} CZK/MWh ({fixed_price / 1000:.4f} CZK/kWh, excl. distribution)"
+        )
     print(f"Battery capacity:            {inputs.battery_capacity_kwh:.2f} kWh")
     print(f"Current battery energy:      {inputs.current_battery_state_kwh:.2f} kWh")
     print(f"Forecast PV tomorrow:        {inputs.pv_kwh:.2f} kWh")
@@ -361,7 +390,7 @@ def _main() -> int:
         f"Low-tariff windows:          {format_tariff_windows(inputs.low_tariff_windows) or '(none)'}"
     )
     print(
-        f"Eligible window:             {win_start_dt:%Y-%m-%d %H:%M} → {win_end_dt:%Y-%m-%d %H:%M} ({'ONLY' if inputs.prefer_window else 'preferred'})"
+        f"Eligible window:             {win_start_dt:%Y-%m-%d %H:%M} → {win_end_dt:%Y-%m-%d %H:%M} ({'low tariff ONLY' if not use_spot else 'ONLY' if inputs.prefer_window else 'preferred'})"
     )
 
     print("\n=== Decision ===")
@@ -401,7 +430,7 @@ def _main() -> int:
     for s in result.chosen_slots:
         print(
             f"- {s.start:%Y-%m-%d %H:%M} → {s.end:%H:%M}  |  {s.price_czk_per_mwh:8.2f} CZK/MWh  ({s.price_czk_per_kwh:.4f} CZK/kWh)"
-            f"  = spot {s.spot_price_czk_per_mwh:.2f} + distribution {s.distribution_czk_per_mwh:.2f}"
+            f"  = energy {s.spot_price_czk_per_mwh:.2f} + distribution {s.distribution_czk_per_mwh:.2f}"
         )
 
     print("\n📌 Merged intervals (easier to execute):")
@@ -441,6 +470,14 @@ def _main() -> int:
             f"(still the cheapest available):\n{above_max_lines}"
         )
         print(f"\n{above_max_text}")
+
+    unplanned_text = ""
+    if result.unplanned_kwh > 1e-9:
+        unplanned_text = (
+            f"ℹ️ {result.unplanned_kwh:.2f} kWh doesn't fit in the charging window; "
+            f"it will be drawn from the grid on demand."
+        )
+        print(f"\n{unplanned_text}")
 
     if args.charger_switch:
         if not args.ha_base_url or not args.ha_token:
@@ -502,6 +539,8 @@ def _main() -> int:
     )
     if above_max_text:
         notification_msg += f"\n\n{above_max_text}"
+    if unplanned_text:
+        notification_msg += f"\n\n{unplanned_text}"
 
     send_pushover_notification(
         message=notification_msg, title=f"⚡ Charging plan for {plan_date.isoformat()}"

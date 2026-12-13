@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Schedule cheapest 15-minute charging slots for a home battery using:
-- OTE 15-min day-ahead prices (EUR/MWh, XLSX)
-- CNB EUR→CZK exchange rate (XLSX)
+- Energy price: either a fixed contract price (CZK/MWh), or
+  OTE 15-min day-ahead prices (EUR/MWh, XLSX) + CNB EUR→CZK exchange rate (XLSX)
+- Distribution tariff (high/low rate by time of day)
 - Home Assistant forecast for tomorrow PV production (kWh)
 - Battery params (capacity, current energy, charge power)
 - Max acceptable price (CZK/MWh)
@@ -10,6 +11,11 @@ Schedule cheapest 15-minute charging slots for a home battery using:
 Default goal:
 If tomorrow PV forecast can fill the battery from current energy to full, do NOT charge from grid.
 Otherwise, charge only the *deficit* at the cheapest eligible 15-min slots (by default overnight).
+
+With a fixed energy price, charging is planned only in the night low-tariff slots
+(low distribution tariff inside the night window). Whatever doesn't fit there is not
+planned: it's cheaper to draw it from the grid on demand. The daytime low tariff is
+never used.
 
 Example:
 python planner.py \
@@ -448,7 +454,8 @@ def load_ha_entity_state(ha_base_url: str, ha_token: str, entity_id: str) -> str
 @dataclass(frozen=True)
 class PlanningInputs:
     plan_date: dt.date
-    eur_czk: float
+    # EUR→CZK rate for converting OTE spot prices. Unused (may be None) with a fixed price.
+    eur_czk: Optional[float]
     pv_kwh: float
     current_battery_state_kwh: float
     battery_capacity_kwh: float
@@ -464,6 +471,11 @@ class PlanningInputs:
     distribution_high_czk_per_mwh: float
     distribution_low_czk_per_mwh: float
     low_tariff_windows: TariffWindows
+
+    # Fixed energy price (CZK/MWh, excl. distribution). When set, OTE spot prices are
+    # not used and charging is planned only in low-tariff slots inside the
+    # window_start..window_end night window; nothing else is ever used.
+    fixed_price_czk_per_mwh: Optional[float] = None
 
     # Policy knobs (same defaults as before)
     reserve_fraction: float = 0.10
@@ -491,6 +503,9 @@ class PlanningResult:
     # Chosen slots whose total price exceeds max_price_czk_per_mwh, merged into
     # contiguous intervals. They are still charged; this is only for alerting.
     slots_above_max_price: List["Slot"]
+    # Grid charge needed that the chosen slots don't cover (eligible slots ran out).
+    # That energy is simply drawn from the grid on demand.
+    unplanned_kwh: float
 
 
 def compute_decision(
@@ -588,23 +603,57 @@ def build_slots_from_ote_df(
     return slots
 
 
+def build_fixed_price_slots(
+    start_local: dt.datetime,
+    end_local: dt.datetime,
+    tz: dt.tzinfo,
+    fixed_price_czk_per_mwh: float,
+    distribution_high_czk_per_mwh: float,
+    distribution_low_czk_per_mwh: float,
+    low_tariff_windows: TariffWindows,
+) -> List["Slot"]:
+    """15-min slots covering [start_local, end_local) at a fixed energy price.
+
+    Each slot's `price_czk_per_mwh` is the fixed price plus the distribution cost
+    for that time of day. Steps in UTC so DST changes give the right slot count.
+    """
+    step = dt.timedelta(minutes=15)
+    utc = dt.timezone.utc
+    t = start_local.astimezone(utc)
+    end_utc = end_local.astimezone(utc)
+
+    slots: List[Slot] = []
+    while t + step <= end_utc:
+        start = t.astimezone(tz)
+        distribution = distribution_price_czk_per_mwh(
+            start,
+            high_czk_per_mwh=distribution_high_czk_per_mwh,
+            low_czk_per_mwh=distribution_low_czk_per_mwh,
+            windows=low_tariff_windows,
+        )
+        slots.append(
+            Slot(
+                start=start,
+                end=(t + step).astimezone(tz),
+                price_czk_per_mwh=fixed_price_czk_per_mwh + distribution,
+                distribution_czk_per_mwh=distribution,
+            )
+        )
+        t += step
+    return slots
+
+
 def plan_charging(
-    ote_df: pd.DataFrame,
+    ote_df: Optional[pd.DataFrame],
     inputs: PlanningInputs,
     tz: dt.tzinfo,
     now_local: Optional[dt.datetime] = None,
 ) -> PlanningResult:
-    """Pure planning function: prices + inputs -> selected slots."""
-    decision = compute_decision(inputs, tz=tz, now_local=now_local)
+    """Pure planning function: prices + inputs -> selected slots.
 
-    slots_all = build_slots_from_ote_df(
-        ote_df,
-        tz=tz,
-        eur_czk=inputs.eur_czk,
-        distribution_high_czk_per_mwh=inputs.distribution_high_czk_per_mwh,
-        distribution_low_czk_per_mwh=inputs.distribution_low_czk_per_mwh,
-        low_tariff_windows=inputs.low_tariff_windows,
-    )
+    `ote_df` is only needed for spot pricing; pass None with a fixed price.
+    """
+    decision = compute_decision(inputs, tz=tz, now_local=now_local)
 
     win_start_dt, win_end_dt = daterange_window(
         inputs.plan_date, inputs.window_start, inputs.window_end, tz
@@ -612,10 +661,39 @@ def plan_charging(
 
     # No price filter: always charge in the cheapest slots (by total price incl.
     # distribution). max_price_czk_per_mwh only flags expensive slots for alerting.
-    in_window = [
-        s for s in slots_all if (s.start >= win_start_dt and s.end <= win_end_dt)
-    ]
-    out_window = [s for s in slots_all if s not in in_window]
+    if inputs.fixed_price_czk_per_mwh is not None:
+        # Fixed price: only the night low-tariff slots are eligible. Charging at the
+        # high tariff, or in the daytime low tariff, costs the same as using grid
+        # power on demand, so whatever doesn't fit is left unplanned.
+        in_window = [
+            s
+            for s in build_fixed_price_slots(
+                win_start_dt,
+                win_end_dt,
+                tz=tz,
+                fixed_price_czk_per_mwh=inputs.fixed_price_czk_per_mwh,
+                distribution_high_czk_per_mwh=inputs.distribution_high_czk_per_mwh,
+                distribution_low_czk_per_mwh=inputs.distribution_low_czk_per_mwh,
+                low_tariff_windows=inputs.low_tariff_windows,
+            )
+            if is_low_tariff(s.start.time(), inputs.low_tariff_windows)
+        ]
+        out_window: List[Slot] = []
+    else:
+        if ote_df is None or inputs.eur_czk is None:
+            raise ValueError("Spot pricing needs OTE prices and an EUR→CZK rate")
+        slots_all = build_slots_from_ote_df(
+            ote_df,
+            tz=tz,
+            eur_czk=inputs.eur_czk,
+            distribution_high_czk_per_mwh=inputs.distribution_high_czk_per_mwh,
+            distribution_low_czk_per_mwh=inputs.distribution_low_czk_per_mwh,
+            low_tariff_windows=inputs.low_tariff_windows,
+        )
+        in_window = [
+            s for s in slots_all if (s.start >= win_start_dt and s.end <= win_end_dt)
+        ]
+        out_window = [s for s in slots_all if s not in in_window]
 
     if decision.grid_charge_needed_kwh <= 0:
         chosen: List[Slot] = []
@@ -638,12 +716,15 @@ def plan_charging(
     above_max = merge_contiguous_slots(
         [s for s in chosen if s.price_czk_per_mwh > inputs.max_price_czk_per_mwh]
     )
+    planned_kwh = len(chosen) * inputs.charge_power_kw * 0.25
+    unplanned_kwh = max(0.0, decision.grid_charge_needed_kwh - planned_kwh)
     return PlanningResult(
         inputs=inputs,
         decision=decision,
         chosen_slots=chosen,
         merged_slots=merged,
         slots_above_max_price=above_max,
+        unplanned_kwh=unplanned_kwh,
     )
 
 
@@ -679,12 +760,13 @@ def load_inputs_file(path: str, default_plan_date: dt.date) -> Dict[str, Any]:
 class Slot:
     start: dt.datetime
     end: dt.datetime
-    # Total price we pay: spot + distribution
+    # Total price we pay: energy (spot or fixed) + distribution
     price_czk_per_mwh: float
     distribution_czk_per_mwh: float = 0.0
 
     @property
     def spot_price_czk_per_mwh(self) -> float:
+        """Energy part of the price (spot or fixed), without distribution."""
         return self.price_czk_per_mwh - self.distribution_czk_per_mwh
 
     @property

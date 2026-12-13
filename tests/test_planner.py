@@ -5,6 +5,7 @@ import pytest
 
 from planner import (
     PlanningInputs,
+    build_fixed_price_slots,
     build_slots_from_ote_df,
     compute_decision,
     is_low_tariff,
@@ -511,3 +512,91 @@ class TestConfigurableTariffWindows:
         for s in result.chosen_slots:
             expected = LOW if s in low else HIGH
             assert s.distribution_czk_per_mwh == expected
+
+
+class TestFixedPrice:
+    """Fixed energy price: plan only in the night low tariff, nothing else."""
+
+    FIXED = 3000.0
+
+    def _inputs(self, current_kwh, pv_kwh=0.0, prefer_window=False, capacity=14.2):
+        return PlanningInputs(
+            plan_date=dt.date(2026, 1, 16),
+            eur_czk=None,
+            pv_kwh=pv_kwh,
+            current_battery_state_kwh=current_kwh,
+            battery_capacity_kwh=capacity,
+            charge_power_kw=3.0,
+            max_price_czk_per_mwh=6000.0,
+            window_start=dt.time(0, 0),
+            window_end=dt.time(6, 0),
+            prefer_window=prefer_window,
+            distribution_high_czk_per_mwh=HIGH,
+            distribution_low_czk_per_mwh=LOW,
+            low_tariff_windows=WINDOWS,
+            fixed_price_czk_per_mwh=self.FIXED,
+        )
+
+    def test_charges_only_in_night_low_tariff(self, prague_tz):
+        inputs = self._inputs(current_kwh=8.0, pv_kwh=5.0)
+        now = dt.datetime(2026, 1, 15, 20, 0, tzinfo=prague_tz)
+        result = plan_charging(None, inputs, tz=prague_tz, now_local=now)
+
+        assert result.decision.grid_charge_needed_kwh == pytest.approx(10.79, abs=0.01)
+        assert len(result.chosen_slots) == 15
+        assert [
+            (f"{s.start:%H:%M}", f"{s.end:%H:%M}") for s in result.merged_slots
+        ] == [("00:30", "04:15")]
+        for s in result.chosen_slots:
+            assert s.start.date() == inputs.plan_date
+            assert s.distribution_czk_per_mwh == LOW
+            assert s.price_czk_per_mwh == pytest.approx(self.FIXED + LOW)
+        assert result.unplanned_kwh == 0.0
+        assert result.slots_above_max_price == []
+
+    def test_does_not_charge_outside_night_low_tariff(self, prague_tz):
+        # Empty battery, no PV: needs more than the 4h (12 kWh) night low tariff.
+        # The rest is left unplanned (drawn from the grid on demand), not charged
+        # in high-tariff night slots or the daytime low tariff.
+        inputs = self._inputs(current_kwh=0.0, prefer_window=False)
+        now = dt.datetime(2026, 1, 15, 20, 0, tzinfo=prague_tz)
+        result = plan_charging(None, inputs, tz=prague_tz, now_local=now)
+
+        assert result.decision.grid_charge_needed_kwh > 12.0
+        assert len(result.chosen_slots) == 16, "exactly the night low tariff"
+        assert [
+            (f"{s.start:%H:%M}", f"{s.end:%H:%M}") for s in result.merged_slots
+        ] == [("00:30", "04:30")]
+        assert all(s.distribution_czk_per_mwh == LOW for s in result.chosen_slots)
+        assert result.unplanned_kwh == pytest.approx(
+            result.decision.grid_charge_needed_kwh - 12.0
+        )
+
+    def test_no_charging_needed(self, prague_tz):
+        inputs = self._inputs(current_kwh=12.0, pv_kwh=20.0)
+        now = dt.datetime(2026, 1, 16, 1, 0, tzinfo=prague_tz)
+        result = plan_charging(None, inputs, tz=prague_tz, now_local=now)
+        if result.decision.grid_charge_needed_kwh <= 0:
+            assert result.chosen_slots == []
+
+    def test_slots_handle_dst_change(self, prague_tz):
+        # 2026-03-29: clocks jump 02:00 -> 03:00, so 00:00-06:00 is only 5 hours
+        start = dt.datetime(2026, 3, 29, 0, 0, tzinfo=prague_tz)
+        end = dt.datetime(2026, 3, 29, 6, 0, tzinfo=prague_tz)
+        slots = build_fixed_price_slots(
+            start, end, prague_tz, self.FIXED, HIGH, LOW, WINDOWS
+        )
+        assert len(slots) == 20
+        starts = [f"{s.start:%H:%M}" for s in slots]
+        assert "02:00" not in starts
+        assert f"{slots[starts.index('01:45')].end:%H:%M}" == "03:00"
+
+    def test_spot_mode_still_requires_prices(self, prague_tz):
+        inputs = PlanningInputs(
+            **{
+                **self._inputs(current_kwh=0.0).__dict__,
+                "fixed_price_czk_per_mwh": None,
+            }
+        )
+        with pytest.raises(ValueError):
+            plan_charging(None, inputs, tz=prague_tz)
